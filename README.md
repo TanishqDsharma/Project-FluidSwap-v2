@@ -1,142 +1,213 @@
-# Project-FluidSwap:v2
+# FluidSwap V2
 
+A decentralized exchange for swapping any two ERC-20 tokens, built from scratch in
+Solidity and modelled on Uniswap V2.
 
-## Architecture of Uniswap V2
+> **Not audited.** This is a learning project. Do not use it with real money.
 
-The core contract of UniswapV2 is `UniswapV2Pair`. This contract hold two tokens that traders can swap against or Liquidity Providers can provide liquidity for. Every Different possible pair has a different `UniswapV2Pair`. Every `UniswapV2Pair` contract can pool only one pair of tokens and allows to perform swaps only between these two tokens–this is why it’s called “pair”.
+The ETH-only version is [FluidSwap V1](https://github.com/TanishqDsharma/Project-FluidSwap).
 
+## How it works
 
-### The CORE-PERIPHERY PATTERN
+### The constant product formula
 
-Uniswap V2 contracts are split into two repositories:
+Each pool holds two tokens. Prices come from the pool's balances, with no order
+book:
 
-1. CORE: The CORE repo consist of the most important logic of Uniswap V2. The core contracts are kept as simple as possible to minimize bugs.
-* The CORE consist of the below contracts:
-    1. UniswapV2Pair: This is the main contract responsible for core logic. Manages liquidity pools and swaps.
-    2. UniswapV2Factory: Facilitates the creation of new Pair contracts (liquidity pools).
-    3. UniswapV2ERC20: UniswapV2ERC20 tokens are ERC20-compliant tokens that represent a user's liquidity in Uniswap V2 pools. They extend the ERC20 standard by implementing EIP-2612, enabling off-chain approval of token transfers, which improves gas efficiency and enhances the overall user experience in decentralized finance.
+```
+x * y = k        x and y = the pool's reserves of each token
+```
 
-2. PERIPHERY: Contains multiple contracts that makes it `Uniswap` easier to use. It also includes the `UniswapV2Router`, which is the main entrypoint for the Uniswap UI and other web and decentralized applications working on top of Uniswap. Another important contract in the periphery repository is UniswapV2Library, which is a collection of helper functions that implement important calculations.
+A swap adds to one side and takes from the other so that `k` does not fall. Every
+swap pays a 0.3% fee, which stays in the pool:
 
-Q. What is the term `Pooling Liquidity`?
+```
+output = (input * 997 * outputReserve) / (inputReserve * 1000 + input * 997)
+```
 
-A. Sending tokens to smart contract and store them there for sometime.
+Example: in a pool with 10 ETH and 1000 tokens, selling 1 ETH buys about 90.66
+tokens.
 
+### Core and router
 
+The code is split in two, like Uniswap V2:
 
-### Adding Liquidity:
+- **Core** (factory and pools) holds the money. It is kept small, and only checks
+  that `k` did not fall.
+- **Router** is what users call. It adds price limits, deadlines, swaps through
+  several pools, and ETH. It holds no funds and has no special rights, so it can be
+  replaced without moving any liquidity.
 
-Q. When a user deposit tokens to the contract how much shares should the pool contract mint to the user?
-A. 
+A pool does not ask how much it was sent. It remembers its last balances as
+*reserves*, and anything above them is the payment. So tokens and the call that uses
+them must be in **one transaction**. Use the router unless you are writing a
+contract that does this.
 
- This can be calculated by the below equation:
+### Liquidity providers and LP tokens
 
- s = shares to mint 
- T = Total shares (The current total shares of the pool) before the deposit
- L1 = Value of pool after the user deposits  (You can think value of the pool as the balance of tokens in the pool contract)
- L0 = Value of pool before the user deposits
+Anyone can deposit both tokens at the pool's current ratio. They receive LP tokens,
+which are shares of the pool:
 
-Mint shares proportional to increase of L0 to L1:
- s = (L1-L0/L0)*T
+```
+minted    = totalSupply * deposited / reserve        (the smaller of the two tokens' results)
+withdrawn = balance * burned / totalSupply           (for each token)
+```
 
-Lets take an example and understand this:
+Example: a pool holds 1000 USDC and has 1000 shares. Depositing 200 USDC (and the
+matching amount of the other token) grows it by 20%, so it mints 200 shares.
 
-Suppose, there's a pool contract having 1000 USDC init and we define the state as L0. Later, a user comes and makes a deposit of 200 USDC in the pool lets take this state as L1. The total vaule of the pool in the state L1 is 1200 USDC.
+The first deposit sets the price and mints `sqrt(amount0 * amount1)`. Of that, 1000
+units are locked forever, so the pool can never be fully emptied.
 
-Now, lets use the above equation to mint share to reflect this change:
+### Pool addresses
 
-NOTE: Lets, say total shares before the deposit are 1000
+The factory sorts the two token addresses as numbers. The lower one is `token0`. It
+then deploys the pool with `CREATE2`, which makes the address predictable:
 
-s = (1200-1000/1000)*1000
+```
+address = last 20 bytes of keccak256(0xff, factory, salt, keccak256(creationCode))
+salt    = keccak256(token0, token1)
+```
 
-s= (200/1000)*1000
-s= 200
+*Creation code* is the code that runs once to deploy a contract: the constructor, plus
+the runtime code it returns, plus any constructor arguments. FluidSwap pools have no
+constructor arguments, so they all share the same creation code. The router uses
+this to find a pool without calling the factory.
 
-So, we need to mint 500 shares to reflect the 50% increase in the pools value. Now, total shares in the pool are 1500.
+### Flash loans
 
-Q. When user decides to burn the shares to get back some token, how many tokens should this user receive? 
+`swap` sends the output first and checks the payment last. If you pass any `data`,
+the pool calls `fluidSwapV2Call` on the receiver in between. So a contract can borrow
+almost everything in a pool, use it, and pay it back plus the fee in one transaction.
+If the payment is short, everything is undone.
 
-We can calculate how much token user would receive for burning there shares by using the below equation:
+Repaying in the same token costs `amount * 1000 / 997`, rounded up. In your callback,
+check that `msg.sender` is a real pool and that `sender` is your own contract.
+[`FlashBorrower`](test/mocks/Borrowers.sol) is a small example.
 
-    shares burnt / Total shares * Amount of token locked in the pool contract
+### Price oracle
 
-S = 
+The current price is easy to push around for one transaction, so never rely on it.
+Instead, each pool adds up *price × seconds* in `price0CumulativeLast` and
+`price1CumulativeLast`. Read it twice, and the average price in between is:
 
-### Factory
+```
+average = (later - earlier) / seconds passed        (divide by 2^112 for the decimal value)
+```
 
-Q. How addresses are converted to their numerical value?
-
-A. Addresses are 20 bytes data that are encoded as hexadecimal value. One byte is 8 bits so these 20 bytes can be converted to a
-160 bit number. So, after the addresses converted to numbers they are sorted as regular numbers. The samller address will be assigned to token0 and the larger address will be assigned to token1.
-
-
-Q. What is Creation Code?
-
-A.  It is the runtime code + constructor args. The runtime code is the smart contract code that is compiled down to bytecode. This is the code that is executed when you send transactions.
-
-What to use the byteCode for?
-
-The bytecode will be used by create2 to deploy the fluidSwapV2Pair contract as create allows us to easily calculate the address to the contract before its deployed. The way it calculates is, it takes keccack256 hash of 
-
-1. 0xff : 
-2. deployer: Address of the deployer
-3. salt::
-4. creation bytecode
-
-### Token Swapping
-
-Swapping means giving some amount of token A for some in exchange for some amount of token B. To peform this kind of exchange we need a mediator for that:
-
-1. Provide actual Exchange Rates
-2. Guarantees that all exchanges are paid in full, i.e. all exchanges are made under correct rate.
-
-When we were working on Liqudity Provision we learned that its the amount of liquidity that defines the rates in the exchange.
-
-
-NOTE: Transfer and TransferFrom
-
-There are two ways to perform token transfers:
-
-1. By calling `transfer` method of the token contract and passing recipient’s address and the amount to be sent.
-2. By calling approve method to allow the other user or contract to transfer some amount of your tokens to their address. The other party would have to call transferFrom to get your tokens. You pay only for approving a certain amount; the other party pays for the actual transfer.
-
-### Price Oracle:
-
-A price oracle is a serivce that provides reliable, real-world data (like the price of a cryptocurrency or other asset) and this can be queried by smartcontracts.
-
-Uniswap is a decentralized application that is running onchain. Usually its used for excahnging tokens but it can also be used as a `price oracle`. 
-
-
-# Output Amount Calculation:
-
-In constant product exchange price is simply a relation between reserves.
-
-Lets take a look at constant product formula:
-
-           x*y = k
-
-Where x and y are pair reserves (reserve0) and (reserve1). When doing a swap, x and y are changed but k remains the same (or it grows slowly thanks to swap fees). 
-
-We can write the above formula as:
-
-(x+r*deltax)(y-delaty) = xy
-
-Where r is 1-swapfee , (1-0.3=0.997) delta x is the amount we give in to get deltay the amount we get.
-
-After doing the algebraic calcs we get:
-
-    deltay = y*r*deltax/x+r*deltax
-
-
-### FlashLoan 
-
-Flashloan is an unlimited and uncollaterlaizes loan the needs to be paid in the same transaction where its taken. 
-
-Flashloans can only be used by smart contracts. Here's how borrowing / repayinh happens in flash loans:
-
-1. A smart contract borrows a flashloan from another contract
-2. The lender contract sends token to the borrowing contract and calls a special function in the contract.
-3. In the special function, the borrowing contract performs some operations with the loan and then transfers the loan back.
-4. The lender contract ensures that the whole amount was paid back. In case when there are fees, it also ensures that they were paid.
-5. Control flow returns to the borrowing contract.
-
+Moving that average means holding a wrong price for a long time, which is
+expensive. Longer periods are safer. Do the subtraction in an `unchecked` block,
+because the sums are allowed to wrap around. They are updated by the first call in a
+block that changes the reserves, so call `sync` first or add the time since the last
+update yourself.
+
+### Protocol fee
+
+Off by default. If the `feeToSetter` account sets a fee receiver, the protocol gets
+one sixth of the fees (0.05% of each trade) and liquidity providers keep the rest
+(0.25%). It is paid in new LP tokens at the next deposit or withdrawal.
+
+## Contracts
+
+| Contract | Purpose |
+|---|---|
+| [`FluidSwapV2Factory`](src/FluidSwapV2Factory.sol) | Creates one pool per pair of tokens and keeps the registry |
+| [`FluidSwapV2Pair`](src/FluidSwapV2Pair.sol) | One pool. Also its own LP token, with signature approvals (EIP-2612) |
+| [`FluidSwapV2Router`](src/FluidSwapV2Router.sol) | Entry point for users |
+| [`FluidSwapV2Library`](src/libraries/FluidSwapV2Library.sol) | The formulas and the pool address calculation |
+
+### Router functions
+
+| | You choose the amount sold | You choose the amount bought |
+|---|---|---|
+| Token to token | `swapExactTokensForTokens` | `swapTokensForExactTokens` |
+| ETH to token | `swapExactETHForTokens` | `swapETHForExactTokens` |
+| Token to ETH | `swapExactTokensForETH` | `swapTokensForExactETH` |
+
+- Swaps take a `path`, such as `[A, WETH, B]`. Each step pays the 0.3% fee.
+- `addLiquidity` and `removeLiquidity` have `ETH` versions. Withdrawals also have
+  `WithPermit` versions, which need a signature instead of an approval transaction.
+- Functions ending in `SupportingFeeOnTransferTokens` are for tokens that take a fee
+  on every transfer. In the swaps, the minimum applies to what the receiver gets. In
+  the withdrawals, the token minimum applies to what the pool sends, before the
+  token's own fees.
+- `getAmountsOut` and `getAmountsIn` return exactly what the matching swap would pay
+  or charge.
+
+The [interfaces](src/interfaces) document every function, event and error.
+
+## Differences from Uniswap V2
+
+- **Dust cannot block the first deposit.** On Uniswap V2, sending a tiny amount to a
+  new pool and calling `sync` makes the router's first deposit fail or use a false
+  price. Here the router ignores the reserves until someone holds LP tokens.
+- **A used permit does not block a withdrawal.** Anyone can submit your permit before
+  you do. The router then continues if the approval is there.
+- **The router only moves what a call brought in**, never its whole balance.
+- **No hard-coded code hash.** The router works it out when it is deployed, so it
+  cannot be wrong after a compiler change.
+- **Locked liquidity goes to `0x…dEaD`**, because OpenZeppelin tokens cannot be minted
+  to the zero address.
+- **Custom errors** instead of text messages.
+- The callback is named `fluidSwapV2Call`.
+
+## Known limits
+
+- `getReserves` is the current price, which one trade can move. Use the price oracle
+  above. During a flash loan it also still shows the reserves from before the loan.
+- Tokens whose balances change by themselves (rebasing tokens) are a bad fit. Anyone
+  can take the gains with `skim`, and losses fall on the liquidity providers.
+- If a token can be paused or can block addresses, it can also stop trades and
+  withdrawals in its pools. Other pools are not affected.
+- Tokens sent straight to a pool by mistake can be taken by anyone. Tokens sent to the
+  router are stuck.
+- `feeToSetter` can turn the protocol fee on and off and hand over that right. It has
+  no other power, and there is no other admin.
+
+## Getting started
+
+You need [Foundry](https://book.getfoundry.sh/getting-started/installation).
+
+```bash
+git clone --recurse-submodules https://github.com/TanishqDsharma/Project-FluidSwap-v2.git
+cd Project-FluidSwap-v2
+forge build
+forge test
+```
+
+Other useful commands:
+
+```bash
+FOUNDRY_PROFILE=ci forge test       # more random inputs, as run in CI
+forge coverage --ir-minimum         # test coverage
+forge fmt                           # format the code
+```
+
+### Try it locally
+
+`LocalDemo` creates two test tokens, funds an ETH pool for each and swaps one for the
+other through both. The address is Anvil's first test account.
+
+```bash
+anvil
+# in a second terminal
+forge script script/LocalDemo.s.sol --rpc-url http://127.0.0.1:8545 --broadcast \
+  --unlocked --sender 0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266
+```
+
+`script/Deploy.s.sol` deploys only the factory and router. It reads the network's WETH
+address from `WETH` and the fee admin from `FEE_TO_SETTER`.
+
+## Tests
+
+| Folder | What it checks |
+|---|---|
+| `test/unit` | Every function, limit, event and error, with exact amounts |
+| `test/security` | Blocking and inflating pools, unusual tokens, and one test for each bug found in the first version |
+| `test/fuzz` | Random pools and trades, with 18 and 6 decimal tokens: quotes match swaps, round trips never profit, and fees are exact |
+| `test/invariant` | Random sequences of calls by several users, with the protocol fee off and on: LP tokens never lose value, no funds get stuck, and everyone can withdraw |
+| `test/script` | The deploy and demo scripts |
+
+## License
+
+[MIT](LICENSE)
