@@ -3,7 +3,7 @@ pragma solidity 0.8.30;
 
 import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
 
-/// @notice Plain ERC-20 that anyone can mint. For tests and local demos only.
+/// @notice Plain ERC-20 that anyone can mint or burn. For tests and local demos only.
 contract MockERC20 is ERC20 {
     uint8 private immutable _customDecimals;
 
@@ -17,5 +17,9 @@ contract MockERC20 is ERC20 {
 
     function mint(address to, uint256 amount) external {
         _mint(to, amount);
+    }
+
+    function burn(address from, uint256 amount) external {
+        _burn(from, amount);
     }
 }
