@@ -1,90 +1,65 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.18;
+pragma solidity 0.8.30;
 
-import {FluidSwapV2Pair} from "../src/FluidSwapV2Pair.sol";
-import {IFluidSwapV2Pair} from "../src/interfaces/IFluidSwapV2Pair.sol";
+import {FluidSwapV2Pair} from "./FluidSwapV2Pair.sol";
+import {IFluidSwapV2Factory} from "./interfaces/IFluidSwapV2Factory.sol";
+import {FluidSwapV2Library} from "./libraries/FluidSwapV2Library.sol";
 
-/// @title  FluidSwapV2Factory
+/// @title FluidSwapV2Factory
 /// @author Tanishq Sharma
-/// @notice The factory contract is a registry of all deployed pair contracts. This contract is necessary because we don’t want to 
-///         have pairs of identical tokens so liquidity is not split into multiple identical pairs. The contract also simplifies 
-///         pair contracts deployment: instead of deploying the pair contract manually, one can simply call a method in the 
-///         factory contract.
+/// @notice Deploys and tracks one pool per pair of tokens, so liquidity is not split between copies.
+contract FluidSwapV2Factory is IFluidSwapV2Factory {
+    /// @inheritdoc IFluidSwapV2Factory
+    mapping(address tokenA => mapping(address tokenB => address pair)) public getPair;
+    /// @inheritdoc IFluidSwapV2Factory
+    address[] public allPairs;
+    /// @inheritdoc IFluidSwapV2Factory
+    address public feeTo;
+    /// @inheritdoc IFluidSwapV2Factory
+    address public feeToSetter;
 
-contract FluidSwapV2Factory{
-
-
-///////////////
-/// Errors //// 
-/////////////// 
-
-error IdenticalAddresses();
-error PairExists();
-error ZeroAddress();
-
-///////////////
-/// Events //// 
-/////////////// 
-
-event pairCreated(address indexed token0,address indexed token1,address pair,uint256);
-
-
-///////////////////////
-//// State Vars ///////
-///////////////////////
-
-
-mapping(address => mapping(address => address)) public pairs;
-address[] public allPairs; 
-
-////////////////////////// 
-///// Public Functions ///
-////////////////////////// 
-
-/**
- * @notice This function deploys the uniswapV2Pair contract. 
- * @param tokenA Pass address of tokenA 
- * @param tokenB Pass address of tokenB
- * @return pair returns address of the pair contract that was deployed
- */
-
-function createPair(address tokenA, address tokenB) public returns(address pair){
-    
-    // Firstly, it checks that tokenA and tokenB are not same
-    if(tokenA==tokenB){
-        revert IdenticalAddresses();
+    modifier onlyFeeToSetter() {
+        if (msg.sender != feeToSetter) revert Forbidden();
+        _;
     }
 
-    // Next, it sorts the addresses based on their numerical values and returns token0 and token1. 
-
-    (address token0,address token1) = tokenA<tokenB?(tokenA,tokenB):(tokenB,tokenA);
-    
-    // Here, we are checking that token0 is not equal to address0
-    if(token0==address(0)){
-        revert ZeroAddress();
+    constructor(address initialFeeToSetter) {
+        feeToSetter = initialFeeToSetter;
     }
 
-    // Next, we are checking that pair for these token addresses doesn't exists.
-    if(pairs[token0][token1]!=address(0)) revert  PairExists();
+    /// @inheritdoc IFluidSwapV2Factory
+    function createPair(address tokenA, address tokenB) external returns (address pair) {
+        if (tokenA == tokenB) revert IdenticalAddresses();
+        (address token0, address token1) = FluidSwapV2Library.sortTokens(tokenA, tokenB);
+        // token0 is the lower address, so this covers both.
+        if (token0 == address(0)) revert ZeroAddress();
+        if (getPair[token0][token1] != address(0)) revert PairExists();
 
-    // In this line, we are getting the creationcode of FluidSwapV2Pair contract.
-    bytes memory bytecode = type(FluidSwapV2Pair).creationCode;
-    //Calculating the salt
-    bytes32 salt = keccak256(abi.encodePacked(token0,token1));
-    
-    // using create2 for getting the address of FluidSwapV2Pair contract before its deployed
-     assembly {
-            pair := create2(0, add(bytecode, 32), mload(bytecode), salt)
-        }
+        // A salt makes this CREATE2: the address depends only on the factory, the tokens and the pool's code,
+        // so the router can work it out without asking.
+        bytes32 salt = keccak256(abi.encodePacked(token0, token1));
+        pair = address(new FluidSwapV2Pair{salt: salt}());
+        FluidSwapV2Pair(pair).initialize(token0, token1);
 
-    IFluidSwapV2Pair(pair).initialize(token0, token1);
+        getPair[token0][token1] = pair;
+        getPair[token1][token0] = pair;
+        allPairs.push(pair);
 
-    pairs[token0][token1] = pair;
-    pairs[token1][token0] = pair;
+        emit PairCreated(token0, token1, pair, allPairs.length);
+    }
 
-    allPairs.push(pair);
+    /// @inheritdoc IFluidSwapV2Factory
+    function allPairsLength() external view returns (uint256) {
+        return allPairs.length;
+    }
 
-    emit pairCreated(token0, token1, pair, allPairs.length);
-}
+    /// @inheritdoc IFluidSwapV2Factory
+    function setFeeTo(address newFeeTo) external onlyFeeToSetter {
+        feeTo = newFeeTo;
+    }
 
+    /// @inheritdoc IFluidSwapV2Factory
+    function setFeeToSetter(address newFeeToSetter) external onlyFeeToSetter {
+        feeToSetter = newFeeToSetter;
+    }
 }

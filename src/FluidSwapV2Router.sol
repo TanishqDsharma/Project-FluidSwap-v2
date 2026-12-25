@@ -1,307 +1,553 @@
 // SPDX-License-Identifier: MIT
-pragma solidity ^0.8.18;
+pragma solidity 0.8.30;
 
+import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {IERC20Permit} from "@openzeppelin/contracts/token/ERC20/extensions/IERC20Permit.sol";
+import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
+import {Address} from "@openzeppelin/contracts/utils/Address.sol";
+import {FluidSwapV2Pair} from "./FluidSwapV2Pair.sol";
 import {IFluidSwapV2Factory} from "./interfaces/IFluidSwapV2Factory.sol";
 import {IFluidSwapV2Pair} from "./interfaces/IFluidSwapV2Pair.sol";
-import {FluidSwapV2Library} from "../src/FluidSwapV2Library.sol";
+import {IFluidSwapV2Router} from "./interfaces/IFluidSwapV2Router.sol";
+import {IWETH} from "./interfaces/IWETH.sol";
+import {FluidSwapV2Library} from "./libraries/FluidSwapV2Library.sol";
 
+/// @title FluidSwapV2Router
+/// @author Tanishq Sharma
+/// @notice Entry point for users of FluidSwap V2 pools.
+/// @dev Holds no funds between calls and has no owner. It only ever forwards what the current call brought in,
+///      never its whole balance.
+contract FluidSwapV2Router is IFluidSwapV2Router {
+    using SafeERC20 for IERC20;
+    using Address for address payable;
 
+    /// @inheritdoc IFluidSwapV2Router
+    address public immutable factory;
+    /// @inheritdoc IFluidSwapV2Router
+    address public immutable WETH;
+    /// @dev Computed on deployment from the pool's code, so it cannot go stale like a hard-coded hash.
+    bytes32 private immutable _pairCodeHash;
 
-contract FluidSwapV2Router {
-
-
-///////////////
-/// Errors //// 
-/////////////// 
-
-error InsufficientAAmount();
-error InsufficientBAmount();
-error SafeTransferFailed();
-error InsufficientOutputAmount();
-error ExcessiveInputAmount();
-
-IFluidSwapV2Factory factory;
-
-/////////////////////////
-//// Constructor ////////
-/////////////////////////
-
-constructor(address _factory) {
- factory = IFluidSwapV2Factory(_factory);
-}
-
-/** 
-* @notice This function adds liquidty 
-* @param tokenA Pass tokenA to find or create the pair we want to add liquidity to
-* @param tokenB Pass tokenB to find or create the pair we want to add liquidity to
-* @param amountADesired Pass the amount of tokenA you want to deposit to the pair
-* @param amountBDesired Pass the amount of tokenB you want to deposit to the pair
-* @param amountAMin Pass the minimum amount token A you want to deposit
-* @param amountBMin Pass the minimum amount token B you want to deposit
-* @param to address is the address that receives LP-tokens. This the address the will receive the shares that is mintedby 
-    FluidSwapV2Pair
-* @return amountA returns amountA, is the amount of tokens that was actually sent to the FluidSwapV2Pair contract
-* @return amountB returns amountB, is the amount of tokens that was actually sent to the FluidSwapV2Pair contract
-* @return liquidity returns the amount of pool shares that was minted to the address for providing 
-    amountA and amountB for liqudity
-
-*/ 
-
-function addLiquidity(
-    address tokenA, 
-    address tokenB, 
-    uint256 amountADesired, 
-    uint256 amountBDesired, 
-    uint256 amountAMin,
-    uint256 amountBMin,
-    address to) public returns(uint256 amountA, uint256 amountB, uint256 liquidity){
-        
-        // Creating the Pair if the pair doesn't exists
-        if(factory.pairs(tokenA, tokenB)==address(0)){
-            factory.createPair(tokenA, tokenB);
-        }
-
-        // Caluclating the amount of tokenA and tokenB for deposit or we can say that will be sent to the pair contract
-        (amountA, amountB) = _calculateLiquidity(tokenA,tokenB,amountADesired,amountBDesired,amountAMin,amountBMin);
-        
-        // Getting the address of the pairContract 
-        address pairAddress = FluidSwapV2Library.pairFor(address(factory),tokenA,tokenB);
-
-        // Transfers tokenA and tokenB to the Pair contract
-        _safeTransferFrom(tokenA, msg.sender, pairAddress, amountA);
-        _safeTransferFrom(tokenB, msg.sender, pairAddress, amountB);
-
-        // Finally, calling the function mint to get the pool shares.
-        liquidity = IFluidSwapV2Pair(pairAddress).mint(to);
-
-
-}
-
-/**
- * @notice 
- * @param tokenA Pass tokenA address
- * @param tokenB Pass tokenB address
- * @param liquidity is the amount of LP tokens to burn
- * @param amountAMin is the minimum amount tokenA to get in return
- * @param amountBMin is the minimum amount tokenB to get in return
- * @param to the address that will receive tokens.
- * @return amountA This is the amount of tokenA that will be withdrawn to address to
- * @return amountB This is the amount of tokenB that will be withdrawn to address to
- */
-
-function removeLiquidity(
-    address tokenA, 
-    address tokenB, 
-    uint256 liquidity, 
-    uint256 amountAMin,
-    uint256 amountBMin,
-    address to
-) public returns(uint amountA,uint256 amountB){
-
-    // Finding the pair using address of tokenA and tokenB
-    address pair = FluidSwapV2Library.pairFor(address(factory), tokenA, tokenB);
-
-    //Sending the LP tokens to the pair and burning exact amount of tokens:
-    IFluidSwapV2Pair(pair).transferFrom(msg.sender,pair,liquidity);
-    // Calling the burn function
-    (uint256 amount0,uint256 amount1)=IFluidSwapV2Pair(pair).burn(to);
-
-    //Sorting the Tokens
-    (address token0,) = FluidSwapV2Library.sortTokens(tokenA, tokenB);
-    (amountA,amountB) = tokenA == tokenB ? (amount0,amount1):(amount1,amount0);
-
-    //Checking amount recieved is atleast the minimum
-    if (amountA < amountAMin) revert InsufficientAAmount();
-    if (amountB < amountBMin) revert InsufficientBAmount();
-
-
-
-
-}
-
-/**
-* @notice This function swaps an exact input amount (amountIn) for some output amount not smaller than amountOutMin
-* @param amountIn Enter the amount of tokens you want to swap
-* @param amountOutMin Minimum amount of tokens that you want to recive atlest
-* @param path The path parameter is just an array of token addresses. If we want to swap TokenA for TokenB directly the path 
-              will contain  only Token A and Token B addresses. If we want to swap Token A for Token C via Token B, the path 
-              will contain: Token A address, Token B address, Token C address; the contract would swap Token A for Token B 
-              and then Token B for Token C. 
-* @param to Address to recive the tokens
-*/
-function swapExactTokensForTokens(
-    uint256 amountIn, 
-    uint256 amountOutMin, 
-    address[] calldata path, 
-    address to
-    )  public returns (uint256[] memory amounts){
-
-        // Calling getAmountsOut that will return an array of amounts. 
-        // The first element of the array contains the amount input token that went in. 
-        // The last element of the amounts array contains the amount of token that came out from the last swap. 
-        // NOTE: If the swap involves multiple swap for eg: DAI to WETH and then WETH to USDC then this amounts array will also
-        // contain outputs for the intermediate swaps
-        amounts = FluidSwapV2Library.getAmountsOut(address(factory), amountIn, path);
-        
-        //Checking the amount of last swap that came out is less than amountOutMin than the transaction will revert. This is the
-        // number that users specifies in and it tells the uniswap the minimum amount of tokens that users wants from this swap.
-        if (amounts[amounts.length - 1] < amountOutMin)
-            revert InsufficientOutputAmount();
-            
-        // Now, the input token is being transfered to the pair contract. The input token will be stored inside path[0] and 
-        // pair contract is computed by taking path[0] and path[1]. The way it computes the address is by using create2 and 
-        // the amount to send is stored inside amounts[0]
-        _safeTransferFrom(path[0],msg.sender,FluidSwapV2Library.pairFor(address(factory), path[0], path[1]),amounts[0]);
-        _swap(amounts, path, to);
-    
-    
+    modifier beforeDeadline(uint256 deadline) {
+        if (block.timestamp > deadline) revert Expired();
+        _;
     }
 
+    constructor(address factory_, address weth_) {
+        factory = factory_;
+        WETH = weth_;
+        _pairCodeHash = keccak256(type(FluidSwapV2Pair).creationCode);
+    }
 
-function swapTokensForExactTokens(
-    uint256 amountOut,
-    uint256 amountInMax,
-    address[] calldata path,
-    address to
-) public returns(uint256[] memory amounts){
+    /// @dev Only for unwrapping WETH. ETH sent by mistake is rejected instead of lost.
+    receive() external payable {
+        if (msg.sender != WETH) revert OnlyWETH();
+    }
 
-    amounts = FluidSwapV2Library.getAmountsIn(address(factory), amountOut, path);
+    // ----------------------------------------------------------- add liquidity
 
-    if (amounts[amounts.length - 1] > amountInMax) revert ExcessiveInputAmount();
+    /// @inheritdoc IFluidSwapV2Router
+    function addLiquidity(
+        address tokenA,
+        address tokenB,
+        uint256 amountADesired,
+        uint256 amountBDesired,
+        uint256 amountAMin,
+        uint256 amountBMin,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256 amountA, uint256 amountB, uint256 liquidity) {
+        address pair;
+        (pair, amountA, amountB) =
+            _prepareDeposit(tokenA, tokenB, amountADesired, amountBDesired, amountAMin, amountBMin);
+        _pull(tokenA, pair, amountA);
+        _pull(tokenB, pair, amountB);
+        liquidity = IFluidSwapV2Pair(pair).mint(to);
+    }
 
-    _safeTransferFrom(path[0],msg.sender,FluidSwapV2Library.pairFor(address(factory), path[0], path[1]),amounts[0]);
-    _swap(amounts, path, to);
+    /// @inheritdoc IFluidSwapV2Router
+    function addLiquidityETH(
+        address token,
+        uint256 amountTokenDesired,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to,
+        uint256 deadline
+    ) external payable beforeDeadline(deadline) returns (uint256 amountToken, uint256 amountETH, uint256 liquidity) {
+        address pair;
+        (pair, amountToken, amountETH) =
+            _prepareDeposit(token, WETH, amountTokenDesired, msg.value, amountTokenMin, amountETHMin);
+        _pull(token, pair, amountToken);
+        _payWithETH(pair, amountETH);
+        liquidity = IFluidSwapV2Pair(pair).mint(to);
+        _refundETH(amountETH);
+    }
 
+    // -------------------------------------------------------- remove liquidity
 
-}
+    /// @inheritdoc IFluidSwapV2Router
+    function removeLiquidity(
+        address tokenA,
+        address tokenB,
+        uint256 liquidity,
+        uint256 amountAMin,
+        uint256 amountBMin,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256 amountA, uint256 amountB) {
+        return _removeLiquidity(tokenA, tokenB, liquidity, amountAMin, amountBMin, to);
+    }
 
+    /// @inheritdoc IFluidSwapV2Router
+    function removeLiquidityETH(
+        address token,
+        uint256 liquidity,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256 amountToken, uint256 amountETH) {
+        return _removeLiquidityETH(token, liquidity, amountTokenMin, amountETHMin, to);
+    }
 
+    /// @inheritdoc IFluidSwapV2Router
+    function removeLiquidityWithPermit(
+        address tokenA,
+        address tokenB,
+        uint256 liquidity,
+        uint256 amountAMin,
+        uint256 amountBMin,
+        address to,
+        uint256 deadline,
+        bool approveMax,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external beforeDeadline(deadline) returns (uint256 amountA, uint256 amountB) {
+        _permit(_existingPair(tokenA, tokenB), liquidity, deadline, approveMax, v, r, s);
+        return _removeLiquidity(tokenA, tokenB, liquidity, amountAMin, amountBMin, to);
+    }
 
-//////////////////////////////////// 
-//// Private and Internal Funcs //// 
-//////////////////////////////////// 
+    /// @inheritdoc IFluidSwapV2Router
+    function removeLiquidityETHWithPermit(
+        address token,
+        uint256 liquidity,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to,
+        uint256 deadline,
+        bool approveMax,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external beforeDeadline(deadline) returns (uint256 amountToken, uint256 amountETH) {
+        _permit(_existingPair(token, WETH), liquidity, deadline, approveMax, v, r, s);
+        return _removeLiquidityETH(token, liquidity, amountTokenMin, amountETHMin, to);
+    }
 
-/** 
-* @param tokenA Pass tokenA to find or create the pair we want to add liquidity to
-* @param tokenB Pass tokenB to find or create the pair we want to add liquidity to
-* @param amountADesired Pass the amount of tokenA you want to deposit to the pair
-* @param amountBDesired Pass the amount of tokenB you want to deposit to the pair
-* @param amountAMin Pass the minimum amount token A you want to deposit
-* @param amountBMin Pass the minimum amount token B you want to deposit
-*/
+    /// @inheritdoc IFluidSwapV2Router
+    function removeLiquidityETHSupportingFeeOnTransferTokens(
+        address token,
+        uint256 liquidity,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256 amountETH) {
+        return _removeLiquidityETHWithTokenFee(token, liquidity, amountTokenMin, amountETHMin, to);
+    }
 
-function _calculateLiquidity(
+    /// @inheritdoc IFluidSwapV2Router
+    function removeLiquidityETHWithPermitSupportingFeeOnTransferTokens(
+        address token,
+        uint256 liquidity,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to,
+        uint256 deadline,
+        bool approveMax,
+        uint8 v,
+        bytes32 r,
+        bytes32 s
+    ) external beforeDeadline(deadline) returns (uint256 amountETH) {
+        _permit(_existingPair(token, WETH), liquidity, deadline, approveMax, v, r, s);
+        return _removeLiquidityETHWithTokenFee(token, liquidity, amountTokenMin, amountETHMin, to);
+    }
+
+    // ------------------------------------------------------------------- swaps
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapExactTokensForTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256[] memory amounts) {
+        amounts = _amountsForExactInput(amountIn, amountOutMin, path);
+        _payFirstPair(path, amounts[0]);
+        _swap(amounts, path, to);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapTokensForExactTokens(
+        uint256 amountOut,
+        uint256 amountInMax,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256[] memory amounts) {
+        amounts = _amountsForExactOutput(amountOut, amountInMax, path);
+        _payFirstPair(path, amounts[0]);
+        _swap(amounts, path, to);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapExactETHForTokens(uint256 amountOutMin, address[] calldata path, address to, uint256 deadline)
+        external
+        payable
+        beforeDeadline(deadline)
+        returns (uint256[] memory amounts)
+    {
+        _checkStartsWithWETH(path);
+        amounts = _amountsForExactInput(msg.value, amountOutMin, path);
+        _payWithETH(_pairFor(path[0], path[1]), amounts[0]);
+        _swap(amounts, path, to);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapTokensForExactETH(
+        uint256 amountOut,
+        uint256 amountInMax,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256[] memory amounts) {
+        _checkEndsWithWETH(path);
+        amounts = _amountsForExactOutput(amountOut, amountInMax, path);
+        _payFirstPair(path, amounts[0]);
+        _swap(amounts, path, address(this));
+        _sendETH(to, amountOut);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapExactTokensForETH(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) returns (uint256[] memory amounts) {
+        _checkEndsWithWETH(path);
+        amounts = _amountsForExactInput(amountIn, amountOutMin, path);
+        _payFirstPair(path, amounts[0]);
+        _swap(amounts, path, address(this));
+        _sendETH(to, amounts[amounts.length - 1]);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapETHForExactTokens(uint256 amountOut, address[] calldata path, address to, uint256 deadline)
+        external
+        payable
+        beforeDeadline(deadline)
+        returns (uint256[] memory amounts)
+    {
+        _checkStartsWithWETH(path);
+        amounts = _amountsForExactOutput(amountOut, msg.value, path);
+        _payWithETH(_pairFor(path[0], path[1]), amounts[0]);
+        _swap(amounts, path, to);
+        _refundETH(amounts[0]);
+    }
+
+    // ----------------------------------------------- swaps, transfer-fee tokens
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapExactTokensForTokensSupportingFeeOnTransferTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) {
+        _checkPath(path);
+        _payFirstPair(path, amountIn);
+        _swapWhatArrives(path, amountOutMin, to);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapExactETHForTokensSupportingFeeOnTransferTokens(
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external payable beforeDeadline(deadline) {
+        _checkStartsWithWETH(path);
+        _payWithETH(_existingPair(path[0], path[1]), msg.value);
+        _swapWhatArrives(path, amountOutMin, to);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function swapExactTokensForETHSupportingFeeOnTransferTokens(
+        uint256 amountIn,
+        uint256 amountOutMin,
+        address[] calldata path,
+        address to,
+        uint256 deadline
+    ) external beforeDeadline(deadline) {
+        _checkEndsWithWETH(path);
+        _payFirstPair(path, amountIn);
+        uint256 amountOut = _swapWhatArrives(path, amountOutMin, address(this));
+        _sendETH(to, amountOut);
+    }
+
+    // ------------------------------------------------------------------ quotes
+
+    /// @inheritdoc IFluidSwapV2Router
+    function quote(uint256 amountA, uint256 reserveA, uint256 reserveB) external pure returns (uint256 amountB) {
+        return FluidSwapV2Library.quote(amountA, reserveA, reserveB);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function getAmountOut(uint256 amountIn, uint256 reserveIn, uint256 reserveOut)
+        external
+        pure
+        returns (uint256 amountOut)
+    {
+        return FluidSwapV2Library.getAmountOut(amountIn, reserveIn, reserveOut);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function getAmountIn(uint256 amountOut, uint256 reserveIn, uint256 reserveOut)
+        external
+        pure
+        returns (uint256 amountIn)
+    {
+        return FluidSwapV2Library.getAmountIn(amountOut, reserveIn, reserveOut);
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function getAmountsOut(uint256 amountIn, address[] calldata path) public view returns (uint256[] memory amounts) {
+        _checkPath(path);
+        amounts = new uint256[](path.length);
+        amounts[0] = amountIn;
+        for (uint256 i; i < path.length - 1; ++i) {
+            (uint256 reserveIn, uint256 reserveOut) =
+                _reserves(_existingPair(path[i], path[i + 1]), path[i], path[i + 1]);
+            amounts[i + 1] = FluidSwapV2Library.getAmountOut(amounts[i], reserveIn, reserveOut);
+        }
+    }
+
+    /// @inheritdoc IFluidSwapV2Router
+    function getAmountsIn(uint256 amountOut, address[] calldata path) public view returns (uint256[] memory amounts) {
+        _checkPath(path);
+        amounts = new uint256[](path.length);
+        amounts[path.length - 1] = amountOut;
+        // Works backwards: the price of the last step decides how much the step before it must produce.
+        for (uint256 i = path.length - 1; i > 0; --i) {
+            (uint256 reserveIn, uint256 reserveOut) =
+                _reserves(_existingPair(path[i - 1], path[i]), path[i - 1], path[i]);
+            amounts[i - 1] = FluidSwapV2Library.getAmountIn(amounts[i], reserveIn, reserveOut);
+        }
+    }
+
+    // ------------------------------------------------------- liquidity helpers
+
+    /// @dev Finds or creates the pool, and works out the largest deposit at its ratio within both desired amounts.
+    function _prepareDeposit(
         address tokenA,
         address tokenB,
         uint256 amountADesired,
         uint256 amountBDesired,
         uint256 amountAMin,
         uint256 amountBMin
-    ) internal returns (uint256 amountA, uint256 amountB) {
-        (uint256 reserveA, uint256 reserveB) = FluidSwapV2Library.getReserves(address(factory),tokenA,tokenB);
+    ) private returns (address pair, uint256 amountA, uint256 amountB) {
+        if (IFluidSwapV2Factory(factory).getPair(tokenA, tokenB) == address(0)) {
+            IFluidSwapV2Factory(factory).createPair(tokenA, tokenB);
+        }
+        pair = _pairFor(tokenA, tokenB);
 
-        // If the amount of token A and token B inside the contract is 0. Then the amountA and amountB will exactly the amount
-        // user desired that is amountADesired and amountBDesired. Otherwise, the pair contract already has some tokens init so we
-        // need to do some calculations.
-        if (reserveA == 0 && reserveB == 0) {
-            (amountA, amountB) = (amountADesired, amountBDesired);
-        } else {
-
-            // Given the amountADesired it calculates the equvalent amount of tokenB which is amountBOptimal
-            uint256 amountBOptimal = FluidSwapV2Library.quote(amountADesired,reserveA,reserveB);
-            
-            // If the amountBoptimal is less than the amountBDesired then, it checks if the amountBoptimal is greater than amountBMin
-            // and then if all the check passes then the amount of tokenA that will be sent is equal to amountADesired and amount of tokenB
-            // that will be sent will be equal to amountBOptimal
-
+        (amountA, amountB) = (amountADesired, amountBDesired);
+        // Until someone holds LP tokens the pool has no price. Checking the reserves instead would let anyone
+        // block or skew the first deposit by sending dust to the pool and calling `sync`.
+        if (IERC20(pair).totalSupply() != 0) {
+            (uint256 reserveA, uint256 reserveB) = _reserves(pair, tokenA, tokenB);
+            uint256 amountBOptimal = FluidSwapV2Library.quote(amountADesired, reserveA, reserveB);
             if (amountBOptimal <= amountBDesired) {
-                
-                if (amountBOptimal <= amountBMin) revert InsufficientBAmount();
-                (amountA, amountB) = (amountADesired, amountBOptimal);
-            } 
-            
-            // If the amountBoptimal greater than the amount user specified (amountBDesired) then we follow the below logic
-    
-            else {
-                // Given the amountBDesired it calculates the equvalent amount of tokenA which is amountAOptimal
-                uint256 amountAOptimal = FluidSwapV2Library.quote(amountBDesired,reserveB,reserveA);
-                
-
-                // If the amountAoptimal is less than the amountADesired then, it checks if the amountAoptimal is greater than 
-                // amountAMin and then if all the check passes then the amount of tokenA that will be sent are amountAoptimal 
-                // and amount of tokenB  that will be sent are amountBDesired
-
-                assert(amountAOptimal <= amountADesired);
-                
-                if (amountAOptimal <= amountAMin) revert InsufficientAAmount();
-                (amountA, amountB) = (amountAOptimal, amountBDesired);
-            
+                amountB = amountBOptimal;
+            } else {
+                amountA = FluidSwapV2Library.quote(amountBDesired, reserveB, reserveA);
             }
         }
+        if (amountA < amountAMin) revert InsufficientAAmount();
+        if (amountB < amountBMin) revert InsufficientBAmount();
     }
 
-    /// @notice The _swap function performs a series of token swaps along a predefined path. For each step, it calculates how much of the
-    /// output token should be sent out and where the output tokens should be sent (either to the next pair in the path or the final recipient).
-    /// @param amounts The amounts here is same as the amounts param as seen in swapExactTokensForTokens which has first elements
-    /// as inputAmount , next the intemediary output amount and last element is the output amount for last swap.
-    /// @param path Is the address of the token to swap
-    /// @param to_  Receiver of the final output token
-    function _swap(
-        uint256[] memory amounts,
-        address[] memory path,
-        address to_
-    ) internal {
-        for (uint256 i; i < path.length - 1; i++) {
-            
-            // Input token will be the token at path[i] position and output token will be token at path[i+1] position
-            (address input, address output) = (path[i], path[i + 1]);
-            
-            //In this line we are doing sorting of the tokens, to determine the address which will be stores in token0. So here 
-            // Smaller address out of the two tokens will be stored in token0.The sorting ensures consistency in token pair references 
-            // in liquidity pools.
-            (address token0, ) = FluidSwapV2Library.sortTokens(input, output);
-            
+    function _removeLiquidity(
+        address tokenA,
+        address tokenB,
+        uint256 liquidity,
+        uint256 amountAMin,
+        uint256 amountBMin,
+        address to
+    ) private returns (uint256 amountA, uint256 amountB) {
+        address pair = _existingPair(tokenA, tokenB);
+        _pull(pair, pair, liquidity);
+        (uint256 amount0, uint256 amount1) = IFluidSwapV2Pair(pair).burn(to);
+        (amountA, amountB) = tokenA < tokenB ? (amount0, amount1) : (amount1, amount0);
+        if (amountA < amountAMin) revert InsufficientAAmount();
+        if (amountB < amountBMin) revert InsufficientBAmount();
+    }
 
-            //The amount of output tokens to be received is taken from amounts[i + 1]. 
-            //This represents how many of the next token (output) will be obtained from the swap.
-            uint256 amountOut = amounts[i + 1];
-            
-            // This is used to pass to the swap in the last line
-            (uint256 amount0Out, uint256 amount1Out) = input == token0 ? (uint256(0), amountOut) : (amountOut, uint256(0));
-            
-            // This line checks if this is not the final swap then the output is sent to next liquidity pair and if this is the 
-            // final swap the output should be sent to receiver address(the `to_` param).
+    function _removeLiquidityETH(
+        address token,
+        uint256 liquidity,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to
+    ) private returns (uint256 amountToken, uint256 amountETH) {
+        (amountToken, amountETH) = _removeLiquidity(token, WETH, liquidity, amountTokenMin, amountETHMin, address(this));
+        IERC20(token).safeTransfer(to, amountToken);
+        _sendETH(to, amountETH);
+    }
 
-            address to = i < path.length - 2 ? FluidSwapV2Library.pairFor(address(factory),output,path[i + 2]): to_;
-            
-            IFluidSwapV2Pair(FluidSwapV2Library.pairFor(address(factory), input, output)).swap(amount0Out, amount1Out, to, "");
+    /// @dev Forwards the tokens that arrived, which is less than the pool sent.
+    function _removeLiquidityETHWithTokenFee(
+        address token,
+        uint256 liquidity,
+        uint256 amountTokenMin,
+        uint256 amountETHMin,
+        address to
+    ) private returns (uint256 amountETH) {
+        uint256 balanceBefore = IERC20(token).balanceOf(address(this));
+        (, amountETH) = _removeLiquidity(token, WETH, liquidity, amountTokenMin, amountETHMin, address(this));
+        IERC20(token).safeTransfer(to, IERC20(token).balanceOf(address(this)) - balanceBefore);
+        _sendETH(to, amountETH);
+    }
+
+    /// @dev A permit is public once broadcast, so anyone can submit it first and make this one fail. The
+    ///      allowance is then already there, and the withdrawal can go on.
+    function _permit(address pair, uint256 liquidity, uint256 deadline, bool approveMax, uint8 v, bytes32 r, bytes32 s)
+        private
+    {
+        uint256 value = approveMax ? type(uint256).max : liquidity;
+        try IERC20Permit(pair).permit(msg.sender, address(this), value, deadline, v, r, s) {}
+        catch {
+            if (IERC20(pair).allowance(msg.sender, address(this)) < liquidity) revert InvalidPermit();
         }
     }
 
+    // ------------------------------------------------------------ swap helpers
 
-
-function _safeTransferFrom(
-        address token,
-        address from,
-        address to,
-        uint256 value
-    ) private {
-        (bool success, bytes memory data) = token.call(
-            abi.encodeWithSignature(
-                "transferFrom(address,address,uint256)",
-                from,
-                to,
-                value
-            )
-        );
-        if (!success || (data.length != 0 && !abi.decode(data, (bool))))
-            revert SafeTransferFailed();
-
+    function _amountsForExactInput(uint256 amountIn, uint256 amountOutMin, address[] calldata path)
+        private
+        view
+        returns (uint256[] memory amounts)
+    {
+        amounts = getAmountsOut(amountIn, path);
+        if (amounts[amounts.length - 1] < amountOutMin) revert InsufficientOutputAmount();
     }
 
+    function _amountsForExactOutput(uint256 amountOut, uint256 amountInMax, address[] calldata path)
+        private
+        view
+        returns (uint256[] memory amounts)
+    {
+        amounts = getAmountsIn(amountOut, path);
+        if (amounts[0] > amountInMax) revert ExcessiveInputAmount();
+    }
 
+    /// @dev Swaps along the path. Each pool pays the next one directly, and the last one pays `to`.
+    function _swap(uint256[] memory amounts, address[] calldata path, address to) private {
+        for (uint256 i; i < path.length - 1; ++i) {
+            _swapStep(_pairFor(path[i], path[i + 1]), path, i, amounts[i + 1], to);
+        }
+    }
 
+    /// @dev Like `_swap`, but prices each step from what the pool received, because transfers may take a fee.
+    /// @return received What `to` received after all fees.
+    function _swapWhatArrives(address[] calldata path, uint256 amountOutMin, address to)
+        private
+        returns (uint256 received)
+    {
+        IERC20 lastToken = IERC20(path[path.length - 1]);
+        uint256 balanceBefore = lastToken.balanceOf(to);
 
+        for (uint256 i; i < path.length - 1; ++i) {
+            address pair = _existingPair(path[i], path[i + 1]);
+            (uint256 reserveIn, uint256 reserveOut) = _reserves(pair, path[i], path[i + 1]);
+            uint256 amountIn = IERC20(path[i]).balanceOf(pair) - reserveIn;
+            _swapStep(pair, path, i, FluidSwapV2Library.getAmountOut(amountIn, reserveIn, reserveOut), to);
+        }
 
+        received = lastToken.balanceOf(to) - balanceBefore;
+        if (received < amountOutMin) revert InsufficientOutputAmount();
+    }
 
+    function _swapStep(address pair, address[] calldata path, uint256 i, uint256 amountOut, address to) private {
+        address receiver = i + 2 < path.length ? _pairFor(path[i + 1], path[i + 2]) : to;
+        (uint256 amount0Out, uint256 amount1Out) = path[i] < path[i + 1] ? (uint256(0), amountOut) : (amountOut, 0);
+        IFluidSwapV2Pair(pair).swap(amount0Out, amount1Out, receiver, "");
+    }
+
+    function _payFirstPair(address[] calldata path, uint256 amount) private {
+        _pull(path[0], _existingPair(path[0], path[1]), amount);
+    }
+
+    function _checkPath(address[] calldata path) private pure {
+        if (path.length < 2) revert InvalidPath();
+    }
+
+    function _checkStartsWithWETH(address[] calldata path) private view {
+        _checkPath(path);
+        if (path[0] != WETH) revert InvalidPath();
+    }
+
+    function _checkEndsWithWETH(address[] calldata path) private view {
+        _checkPath(path);
+        if (path[path.length - 1] != WETH) revert InvalidPath();
+    }
+
+    // ------------------------------------------------------------- ETH helpers
+
+    /// @dev Wraps ETH and sends it to a pool.
+    function _payWithETH(address pair, uint256 amount) private {
+        IWETH(WETH).deposit{value: amount}();
+        IERC20(WETH).safeTransfer(pair, amount);
+    }
+
+    /// @dev Unwraps WETH and sends it as ETH.
+    function _sendETH(address to, uint256 amount) private {
+        IWETH(WETH).withdraw(amount);
+        payable(to).sendValue(amount);
+    }
+
+    function _refundETH(uint256 spent) private {
+        if (msg.value > spent) payable(msg.sender).sendValue(msg.value - spent);
+    }
+
+    // ------------------------------------------------------------ pool helpers
+
+    /// @dev Moves tokens from the caller straight to a pool.
+    function _pull(address token, address pair, uint256 amount) private {
+        IERC20(token).safeTransferFrom(msg.sender, pair, amount);
+    }
+
+    function _pairFor(address tokenA, address tokenB) private view returns (address) {
+        return FluidSwapV2Library.pairFor(factory, _pairCodeHash, tokenA, tokenB);
+    }
+
+    function _existingPair(address tokenA, address tokenB) private view returns (address pair) {
+        pair = _pairFor(tokenA, tokenB);
+        if (pair.code.length == 0) revert PairNotFound();
+    }
+
+    /// @dev Reserves in the order of the tokens given, not the pool's own order.
+    function _reserves(address pair, address tokenA, address tokenB)
+        private
+        view
+        returns (uint256 reserveA, uint256 reserveB)
+    {
+        (uint112 reserve0, uint112 reserve1,) = IFluidSwapV2Pair(pair).getReserves();
+        return tokenA < tokenB ? (reserve0, reserve1) : (reserve1, reserve0);
+    }
 }
