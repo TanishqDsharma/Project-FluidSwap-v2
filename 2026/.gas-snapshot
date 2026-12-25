@@ -1,0 +1,5 @@
+Boundaries:testInvalidRoute() (gas: 77368)
+Boundaries:testMarketBoundaries() (gas: 2329553)
+Suite:invariantAccounting() (runs: 64, calls: 2048, reverts: 1454)
+Suite:testFuzzTrade(uint64) (runs: 1000, μ: 119411, ~: 120316)
+Suite:testWorkflow() (gas: 383796)
