@@ -1,0 +1,3 @@
+Suite:invariantAccounting() (runs: 64, calls: 2048, reverts: 1454)
+Suite:testFuzzTrade(uint64) (runs: 1000, Î¼: 119411, ~: 120316)
+Suite:testWorkflow() (gas: 383796)
