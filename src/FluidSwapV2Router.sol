@@ -365,10 +365,12 @@ contract FluidSwapV2Router is IFluidSwapV2Router {
             IFluidSwapV2Factory(factory).createPair(tokenA, tokenB);
         }
         pair = _pairFor(tokenA, tokenB);
-        (uint256 reserveA, uint256 reserveB) = _reserves(pair, tokenA, tokenB);
 
         (amountA, amountB) = (amountADesired, amountBDesired);
-        if (reserveA != 0 || reserveB != 0) {
+        // Until someone holds LP tokens the pool has no price. Checking the reserves instead would let anyone
+        // block or skew the first deposit by sending dust to the pool and calling `sync`.
+        if (IERC20(pair).totalSupply() != 0) {
+            (uint256 reserveA, uint256 reserveB) = _reserves(pair, tokenA, tokenB);
             uint256 amountBOptimal = FluidSwapV2Library.quote(amountADesired, reserveA, reserveB);
             if (amountBOptimal <= amountBDesired) {
                 amountB = amountBOptimal;
